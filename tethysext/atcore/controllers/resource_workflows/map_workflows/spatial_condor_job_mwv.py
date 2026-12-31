@@ -15,7 +15,7 @@ from django.shortcuts import render, redirect
 from tethys_sdk.gizmos import JobsTable
 from tethysext.atcore.controllers.resource_workflows.map_workflows import MapWorkflowView
 from tethysext.atcore.models.resource_workflow_steps import SpatialCondorJobRWS
-from tethysext.atcore.services.resource_workflows.helpers import initialize_step_statuses
+from tethysext.atcore.services.resource_workflows.helpers import fail_step_left_working, initialize_step_statuses
 from tethysext.atcore.services.workflow_manager.condor_workflow_manager import ResourceWorkflowCondorJobManager
 
 
@@ -459,9 +459,10 @@ class SpatialCondorJobMWV(MapWorkflowView):
                 step.id, step.STATUS_WORKING,
             )
 
-    # The statuses of a Tethys job that mean DAGMan itself has ended. "Various-Complete" is left out on purpose:
-    # a running DAG reports it whenever no node happens to be queued or running, as between two nodes.
-    DAG_ENDED_STATUSES = ('Complete', 'Error', 'Aborted')
+    # The statuses of a Tethys job that show its DAG has no node left to run. "Error" is left out on purpose: Tethys
+    # also stores it when a status check itself fails, which says nothing about the DAG, and a step marked FAILED can
+    # be rerun, which deletes the job.
+    DAG_ENDED_STATUSES = ('Complete', 'Aborted')
 
     @classmethod
     def fail_step_stranded_by_its_job(cls, session, step, step_job):
@@ -474,9 +475,7 @@ class SpatialCondorJobMWV(MapWorkflowView):
         out of WORKING: the user is told to wait for a job that ended long ago. finalize is the last node, so a
         DAG that has ended with the step still WORKING is one whose finalize did not run.
 
-        The row is locked and read again before the write, as the reporting nodes do, so a finalize that is
-        committing at this moment is not overwritten. Failure here is logged rather than raised: the page that
-        shows the jobs table is still worth rendering.
+        Failure here is logged rather than raised: the page that shows the jobs table is still worth rendering.
 
         Args:
             session(sqlalchemy.orm.Session): Session bound to the step.
@@ -490,29 +489,23 @@ class SpatialCondorJobMWV(MapWorkflowView):
             return False
 
         try:
-            if step_job.status not in cls.DAG_ENDED_STATUSES:
+            job_status = step_job.status
+            if job_status not in cls.DAG_ENDED_STATUSES:
                 return False
 
-            locked_step = (
-                session.query(type(step))
-                .populate_existing()
-                .with_for_update()
-                .filter_by(id=step.id)
-                .one()
-            )
-            stranded = locked_step.get_status(locked_step.ROOT_STATUS_KEY) == locked_step.STATUS_WORKING
-            if stranded:
-                locked_step.set_status(locked_step.ROOT_STATUS_KEY, locked_step.STATUS_FAILED)
-                log.warning(
-                    'Step %s was still %s after its job %s ended as %s: its finalize node did not run. '
-                    'Marked %s.', step.id, step.STATUS_WORKING, step_job.id, step_job.status, step.STATUS_FAILED,
-                )
+            stranded = fail_step_left_working(session, step)
             session.commit()  # also releases the row lock when there was nothing to change
-            return stranded
         except Exception:
             session.rollback()
             log.exception('Could not check whether step %s was stranded by its job.', step.id)
             return False
+
+        if stranded:
+            log.warning(
+                'Step %s was still %s after its job %s ended as %s: its finalize node did not run. Marked %s.',
+                step.id, step.STATUS_WORKING, step_job.id, job_status, step.STATUS_FAILED,
+            )
+        return stranded
 
     def handle_on_submit_locking(self, request, session, resource, step):
         """
