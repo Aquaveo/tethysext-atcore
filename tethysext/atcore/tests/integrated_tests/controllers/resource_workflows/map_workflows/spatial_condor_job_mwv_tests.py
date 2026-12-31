@@ -19,7 +19,7 @@ from tethysext.atcore.controllers.resource_workflows.map_workflows.spatial_condo
 from tethysext.atcore.controllers.resource_workflows.mixins import WorkflowViewMixin
 from tethysext.atcore.controllers.resource_workflows.workflow_view import ResourceWorkflowView
 from tethysext.atcore.models.resource_workflow_steps.spatial_dataset_rws import SpatialDatasetRWS
-from tethysext.atcore.models.app_users import Resource
+from tethysext.atcore.models.app_users import Resource, ResourceWorkflow, ResourceWorkflowStep
 from tethysext.atcore.services.map_manager import MapManagerBase
 from tethysext.atcore.services.workflow_manager.condor_workflow_manager import ResourceWorkflowCondorJobManager
 from tethysext.atcore.tests.factories.django_user import UserFactory
@@ -247,6 +247,111 @@ class SpatialCondorJobMwvTests(WorkflowViewTestCase):
         arg_call_list = mock_render.call_args_list[0][0][2]
         self.assertIn('jobs_table', arg_call_list)
         self.assertEqual(0, len(arg_call_list['jobs_table']['jobs']))
+
+    def _stored_step(self, status):
+        """A step with the given status that is in the database (the step setUp builds holds mocks, so it is not)."""
+        workflow = ResourceWorkflow(name='stranded')
+        workflow.resource = Resource(name='stranded')
+        step = ResourceWorkflowStep(name='run', help='', order=1)
+        step.set_status(ResourceWorkflowStep.ROOT_STATUS_KEY, status)
+        workflow.steps.append(step)
+        self.session.add(workflow)
+        self.session.commit()
+        return step
+
+    def _status_in_database(self, step):
+        self.session.expire_all()
+        return self.session.query(ResourceWorkflowStep).get(step.id).get_status(ResourceWorkflowStep.ROOT_STATUS_KEY)
+
+    def test_fail_step_stranded_by_its_job__dag_ended(self):
+        for job_status in ('Complete', 'Error', 'Aborted'):
+            with self.subTest(job_status=job_status):
+                step = self._stored_step(ResourceWorkflowStep.STATUS_WORKING)
+                job = mock.MagicMock(id=7, status=job_status)
+
+                ret = SpatialCondorJobMWV.fail_step_stranded_by_its_job(self.session, step, job)
+
+                self.assertTrue(ret)
+                self.assertEqual(ResourceWorkflowStep.STATUS_FAILED, self._status_in_database(step))
+
+    def test_fail_step_stranded_by_its_job__dag_still_running(self):
+        # Various-Complete is what a running DAG reports between two nodes
+        for job_status in ('Pending', 'Submitted', 'Running', 'Various', 'Various-Complete'):
+            with self.subTest(job_status=job_status):
+                step = self._stored_step(ResourceWorkflowStep.STATUS_WORKING)
+                job = mock.MagicMock(id=7, status=job_status)
+
+                ret = SpatialCondorJobMWV.fail_step_stranded_by_its_job(self.session, step, job)
+
+                self.assertFalse(ret)
+                self.assertEqual(ResourceWorkflowStep.STATUS_WORKING, self._status_in_database(step))
+
+    def test_fail_step_stranded_by_its_job__step_not_working(self):
+        for step_status in (ResourceWorkflowStep.STATUS_COMPLETE, ResourceWorkflowStep.STATUS_FAILED,
+                            ResourceWorkflowStep.STATUS_PENDING):
+            with self.subTest(step_status=step_status):
+                step = self._stored_step(step_status)
+                job = mock.MagicMock(id=7, status='Complete')
+
+                ret = SpatialCondorJobMWV.fail_step_stranded_by_its_job(self.session, step, job)
+
+                self.assertFalse(ret)
+                self.assertEqual(step_status, self._status_in_database(step))
+
+    def test_fail_step_stranded_by_its_job__job_row_missing(self):
+        step = self._stored_step(ResourceWorkflowStep.STATUS_WORKING)
+
+        ret = SpatialCondorJobMWV.fail_step_stranded_by_its_job(self.session, step, None)
+
+        self.assertFalse(ret)
+        self.assertEqual(ResourceWorkflowStep.STATUS_WORKING, self._status_in_database(step))
+
+    def test_fail_step_stranded_by_its_job__finalize_reported_meanwhile(self):
+        step = self._stored_step(ResourceWorkflowStep.STATUS_COMPLETE)
+        job = mock.MagicMock(id=7, status='Complete')
+
+        # The page read WORKING; by the time the row is locked, finalize has committed COMPLETE
+        with mock.patch.object(
+            ResourceWorkflowStep, 'get_status',
+            side_effect=[ResourceWorkflowStep.STATUS_WORKING, ResourceWorkflowStep.STATUS_COMPLETE]
+        ):
+            ret = SpatialCondorJobMWV.fail_step_stranded_by_its_job(self.session, step, job)
+
+        self.assertFalse(ret)
+        self.assertEqual(ResourceWorkflowStep.STATUS_COMPLETE, self._status_in_database(step))
+
+    @mock.patch('tethysext.atcore.controllers.resource_workflows.map_workflows.spatial_condor_job_mwv.log')
+    def test_fail_step_stranded_by_its_job__status_check_fails(self, mock_log):
+        step = self._stored_step(ResourceWorkflowStep.STATUS_WORKING)
+        job = mock.MagicMock(id=7)
+        type(job).status = mock.PropertyMock(side_effect=RuntimeError('scheduler unreachable'))
+
+        ret = SpatialCondorJobMWV.fail_step_stranded_by_its_job(self.session, step, job)
+
+        self.assertFalse(ret)
+        mock_log.exception.assert_called_once()
+        self.assertEqual(ResourceWorkflowStep.STATUS_WORKING, self._status_in_database(step))
+
+    @mock.patch.object(SpatialCondorJobMWV, 'fail_step_stranded_by_its_job')
+    @mock.patch.object(ResourceWorkflowView, 'workflow_locked_for_request_user', return_value=False)
+    @mock.patch.object(ResourceWorkflowView, 'is_read_only', return_value=False)
+    @mock.patch('tethysext.atcore.controllers.resource_workflows.map_workflows.spatial_condor_job_mwv.render')
+    @mock.patch('tethysext.atcore.controllers.resource_workflows.workflow_view.get_active_app')
+    @mock.patch.object(AppUsersViewMixin, 'get_app')
+    def test_render_condor_jobs_table__checks_for_a_stranded_step(self, mock_get_app, mock_get_active_app, _, __,
+                                                                  ___, mock_fail_stranded):
+        app = mock.MagicMock()
+        step_job = mock.MagicMock()
+        app.get_job_manager.return_value.get_job.return_value = step_job
+        mock_get_app.return_value = app
+        mock_get_active_app.return_value = mock.MagicMock(url_namespace='app_namespace')
+        self.request.user.is_anonymous = False
+        self.step.set_status(SpatialDatasetRWS.ROOT_STATUS_KEY, SpatialDatasetRWS.STATUS_WORKING)
+
+        SpatialCondorJobMWV().render_condor_jobs_table(self.request, self.session, self.resource, self.workflow,
+                                                       self.step, None, None)
+
+        mock_fail_stranded.assert_called_once_with(self.session, self.step, step_job)
 
     def test_process_step_data_not_next(self):
         self.request.POST = {}

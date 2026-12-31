@@ -155,6 +155,8 @@ class SpatialCondorJobMWV(MapWorkflowView):
                 'Rendering an empty job table.', current_step.id, job_id
             )
 
+        self.fail_step_stranded_by_its_job(session, current_step, step_job)
+
         jobs_table = JobsTable(
             jobs=[step_job] if step_job else [],
             column_fields=('description', 'creation_time', ),
@@ -456,6 +458,61 @@ class SpatialCondorJobMWV(MapWorkflowView):
                 'Could not restore step %s after a failed job submission; it may be left in %s.',
                 step.id, step.STATUS_WORKING,
             )
+
+    # The statuses of a Tethys job that mean DAGMan itself has ended. "Various-Complete" is left out on purpose:
+    # a running DAG reports it whenever no node happens to be queued or running, as between two nodes.
+    DAG_ENDED_STATUSES = ('Complete', 'Error', 'Aborted')
+
+    @classmethod
+    def fail_step_stranded_by_its_job(cls, session, step, step_job):
+        """
+        Marks a step FAILED when its job has ended but the step still says WORKING.
+
+        The step's status is written by the DAG's last node, finalize, a child of the step's terminal jobs. DAGMan
+        does not run a node whose parent failed, so when a job exits with an error (a program that is not a
+        workflow_step_job, a job the scheduler removed or killed) finalize never runs and nothing moves the step
+        out of WORKING: the user is told to wait for a job that ended long ago. finalize is the last node, so a
+        DAG that has ended with the step still WORKING is one whose finalize did not run.
+
+        The row is locked and read again before the write, as the reporting nodes do, so a finalize that is
+        committing at this moment is not overwritten. Failure here is logged rather than raised: the page that
+        shows the jobs table is still worth rendering.
+
+        Args:
+            session(sqlalchemy.orm.Session): Session bound to the step.
+            step(ResourceWorkflowStep): The step being shown.
+            step_job(TethysJob): The step's job, or None when its row no longer exists.
+
+        Returns:
+            bool: True when the step was marked FAILED.
+        """
+        if step_job is None or step.get_status(step.ROOT_STATUS_KEY) != step.STATUS_WORKING:
+            return False
+
+        try:
+            if step_job.status not in cls.DAG_ENDED_STATUSES:
+                return False
+
+            locked_step = (
+                session.query(type(step))
+                .populate_existing()
+                .with_for_update()
+                .filter_by(id=step.id)
+                .one()
+            )
+            stranded = locked_step.get_status(locked_step.ROOT_STATUS_KEY) == locked_step.STATUS_WORKING
+            if stranded:
+                locked_step.set_status(locked_step.ROOT_STATUS_KEY, locked_step.STATUS_FAILED)
+                log.warning(
+                    'Step %s was still %s after its job %s ended as %s: its finalize node did not run. '
+                    'Marked %s.', step.id, step.STATUS_WORKING, step_job.id, step_job.status, step.STATUS_FAILED,
+                )
+            session.commit()  # also releases the row lock when there was nothing to change
+            return stranded
+        except Exception:
+            session.rollback()
+            log.exception('Could not check whether step %s was stranded by its job.', step.id)
+            return False
 
     def handle_on_submit_locking(self, request, session, resource, step):
         """
