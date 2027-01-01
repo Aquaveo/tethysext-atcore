@@ -319,6 +319,38 @@ def _record_status(session, step, status, node_name):
     session.commit()
 
 
+def fail_step_left_working(session, step):
+    """
+    Marks a step FAILED if it is still WORKING, and says whether it did.
+
+    For a step whose job has ended without any node reporting the step's status. The row is locked and read again
+    first, as the reporting nodes do, so a status a node is committing at this moment is not overwritten. The lock
+    is waited for no longer than the reporting nodes wait. The caller commits, which also releases the lock.
+
+    Args:
+        session(sqlalchemy.orm.Session): Session bound to the step.
+        step(ResourceWorkflowStep): The step.
+
+    Returns:
+        bool: True when the step was WORKING and is now FAILED.
+    """
+    _set_lock_timeout(session)
+
+    locked_step = (
+        session.query(type(step))
+        .populate_existing()
+        .with_for_update()
+        .filter_by(id=step.id)
+        .one()
+    )
+
+    if locked_step.get_status(locked_step.ROOT_STATUS_KEY) != locked_step.STATUS_WORKING:
+        return False
+
+    locked_step.set_status(locked_step.ROOT_STATUS_KEY, locked_step.STATUS_FAILED)
+    return True
+
+
 def get_step_statuses(step):
     """
     The statuses reported by a step's DAG nodes.
